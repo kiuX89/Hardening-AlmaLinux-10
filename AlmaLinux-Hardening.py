@@ -189,19 +189,74 @@ def packages_and_base():
         raise RuntimeError("La commande semanage est introuvable après installation du paquet.")
 
 
+
 def configure_firewall():
     run(["systemctl", "enable", "--now", "firewalld"])
+
     # Le port est ouvert AVANT le changement de port SSH pour éviter de couper l'accès.
     run(["firewall-cmd", "--permanent", f"--add-port={SSH_PORT}/tcp"])
+
     for service in ("ssh", "cockpit", "dhcpv6-client"):
         run(["firewall-cmd", "--permanent", f"--remove-service={service}"], check=False)
+
+    # Détection automatique du réseau IPv4 de l'interface par défaut.
+    import ipaddress
+    import subprocess
+
+    route = subprocess.check_output(
+        ["ip", "-4", "route", "show", "default"],
+        text=True
+    ).strip().splitlines()
+
+    if not route:
+        raise RuntimeError("Aucune route IPv4 par défaut détectée.")
+
+    interface = route[0].split()[route[0].split().index("dev") + 1]
+
+    addresses = subprocess.check_output(
+        ["ip", "-o", "-4", "addr", "show", "dev", interface, "scope", "global"],
+        text=True
+    )
+
+    networks = set()
+
+    for line in addresses.splitlines():
+        fields = line.split()
+        for field in fields:
+            if "/" in field:
+                try:
+                    network = ipaddress.ip_interface(field).network
+                    if not network.is_loopback and not network.is_link_local:
+                        networks.add(str(network))
+                except ValueError:
+                    continue
+
+    if not networks:
+        raise RuntimeError(f"Aucun réseau IPv4 détecté sur {interface}.")
+
+    # Autorise le ping uniquement depuis le réseau détecté.
+    for network in sorted(networks):
+        rule = (
+            f'rule family="ipv4" source address="{network}" '
+            f'icmp-type name="echo-request" accept'
+        )
+
+        run([
+            "firewall-cmd",
+            "--permanent",
+            f"--add-rich-rule={rule}"
+        ])
+
+        log(f"INFO: ping autorisé depuis {network}")
+
     run(["firewall-cmd", "--permanent", "--set-target=DROP"])
+
     # firewalld ne possède pas d'option générique --remove-forward.
     # Les redirections existantes sont laissées intactes plutôt que de supprimer une règle inconnue.
     log("INFO: aucune option générique --remove-forward n'existe dans firewall-cmd; règles de redirection existantes conservées.")
+
     run(["firewall-cmd", "--reload"])
     run(["firewall-cmd", "--query-port", f"{SSH_PORT}/tcp"])
-
 
 def set_selinux_ssh_port():
     """Ajoute directement le port SSH 49222 à la politique SELinux."""
